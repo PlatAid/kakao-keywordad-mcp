@@ -1,0 +1,16 @@
+# Secrets / local state — never commit
+.env
+.env.local
+*.local
+sessions.json
+accounts.json
+*.token
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+dist/
+build/

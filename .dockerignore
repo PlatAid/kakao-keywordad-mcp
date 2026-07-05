@@ -1,0 +1,12 @@
+# Never ship secrets or local cruft into the image.
+.env
+.env.local
+*.local
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+tests/
+sessions.json
+.git/
