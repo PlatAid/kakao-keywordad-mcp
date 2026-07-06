@@ -21,21 +21,28 @@ set -euo pipefail
 PROJECT="${GCP_PROJECT_ID:?set GCP_PROJECT_ID}"
 REGION="${REGION:-asia-northeast3}"
 SERVICE="${SERVICE:-kakao-keywordad-mcp}"
+# OAuth login-on-connect (Kakao business-auth as IdP) is the hosted mode.
+FIRESTORE_DB="${KAKAO_OAUTH_FIRESTORE_DATABASE:-kakao-keywordad-oauth}"
 
 echo "▶ Deploying ${SERVICE} to ${PROJECT}/${REGION} (source build)…"
+# GCP_PROJECT_ID + KAKAO_OAUTH_FIRESTORE_DATABASE enable the Firestore-backed
+# OAuth store so redeploys REUSE the Kakao business token instead of re-minting
+# one (avoids KOE236 token-issuance-cap pileup). Runtime SA needs
+# roles/datastore.user on the project (see DEPLOY.md). Uses a SEPARATE Firestore
+# DB from the Moment MCP so the two servers' OAuth state stays isolated.
 gcloud run deploy "${SERVICE}" \
   --project "${PROJECT}" \
   --region "${REGION}" \
   --source . \
   --allow-unauthenticated \
   --max-instances 1 \
-  --set-env-vars "KAKAO_MCP_TRANSPORT=http" \
-  --set-secrets "KAKAO_REST_API_KEY=kakao-kw-rest-api-key:latest,KAKAO_BUSINESS_CLIENT_SECRET=kakao-kw-business-secret:latest,KAKAO_MCP_ACCESS_TOKEN=kakao-kw-access-token:latest"
+  --set-env-vars "KAKAO_MCP_TRANSPORT=http,KAKAO_AUTH_MODE=oauth,KAKAO_RESOURCE_IDS=keyword:*,GCP_PROJECT_ID=${PROJECT},KAKAO_OAUTH_FIRESTORE_DATABASE=${FIRESTORE_DB}" \
+  --set-secrets "KAKAO_REST_API_KEY=kakao-kw-rest-api-key:latest,KAKAO_BUSINESS_CLIENT_SECRET=kakao-kw-business-secret:latest,KAKAO_MCP_ACCESS_TOKEN=kakao-kw-access-token:latest,KAKAO_MCP_OAUTH_JWT_KEY=kakao-kw-oauth-jwt:latest"
 
-# Learn the deployed URL, then set the OAuth callback (redirect URI) to it.
+# Learn the deployed URL, then set the OAuth base/callback to it.
 URL=$(gcloud run services describe "${SERVICE}" --project "${PROJECT}" --region "${REGION}" --format='value(status.url)')
 gcloud run services update "${SERVICE}" --project "${PROJECT}" --region "${REGION}" \
-  --update-env-vars "KAKAO_REDIRECT_URI=${URL}/auth/kakao/callback" >/dev/null
+  --update-env-vars "PUBLIC_BASE_URL=${URL},KAKAO_REDIRECT_URI=${URL}/auth/kakao/callback" >/dev/null
 
 echo "✅ Done."
 echo "   MCP endpoint : ${URL}/mcp"

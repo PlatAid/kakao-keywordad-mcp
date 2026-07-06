@@ -10,16 +10,26 @@ export GCP_PROJECT_ID=your-gcp-project
 export REGION=asia-northeast3            # (선택) 서울
 ```
 
-민감값 3종을 **Secret Manager**에 생성하고 런타임 SA에 접근권한 부여:
+민감값을 **Secret Manager**에 생성하고 런타임 SA에 접근권한 부여:
 ```bash
 printf '%s' "<REST_API_KEY>"        | gcloud secrets create kakao-kw-rest-api-key    --data-file=- --replication-policy=automatic
 printf '%s' "<BUSINESS_SECRET>"     | gcloud secrets create kakao-kw-business-secret --data-file=- --replication-policy=automatic
 printf '%s' "<ENDPOINT_GATE_TOKEN>" | gcloud secrets create kakao-kw-access-token    --data-file=- --replication-policy=automatic
+openssl rand -hex 48                | gcloud secrets create kakao-kw-oauth-jwt        --data-file=- --replication-policy=automatic  # OAuth 서명키
 # 각 시크릿에 대해:
 gcloud secrets add-iam-policy-binding <name> \
   --member="serviceAccount:<PROJECT_NUMBER>-compute@developer.gserviceaccount.com" \
   --role=roles/secretmanager.secretAccessor
 ```
+
+### Firestore (OAuth 상태 영속화 — KOE236 방지, OAuth 모드 필수)
+```bash
+gcloud firestore databases create --database=kakao-keywordad-oauth --location=$REGION --type=firestore-native
+gcloud projects add-iam-policy-binding $GCP_PROJECT_ID \
+  --member="serviceAccount:<PROJECT_NUMBER>-compute@developer.gserviceaccount.com" \
+  --role="roles/datastore.user"
+```
+> 재배포해도 비즈니스 토큰을 재사용(재발급 없음)해 KOE236을 막는다. 자매 모먼트 MCP와 **별도 DB**로 격리.
 
 ## 배포
 
@@ -29,7 +39,12 @@ bash deploy/deploy.sh
 배포 후 출력되는 `SERVICE_URL`을 확인한다. `KAKAO_REDIRECT_URI`는 스크립트가 자동으로
 `${SERVICE_URL}/auth/kakao/callback` 로 설정한다.
 
-## 로그인 방법
+> `deploy.sh`는 **OAuth 로그인-온-커넥트 모드**로 배포한다(`KAKAO_AUTH_MODE=oauth`, `KAKAO_RESOURCE_IDS=keyword:*`,
+> `GCP_PROJECT_ID`, `KAKAO_OAUTH_FIRESTORE_DATABASE=kakao-keywordad-oauth`, `PUBLIC_BASE_URL`).
+> **카카오 앱 [비즈니스 인증]→[리다이렉트 URI]에 `${SERVICE_URL}/auth/callback`(OAuthProxy 콜백) 등록 필수.**
+> 클라이언트가 `${SERVICE_URL}/mcp` 연결 시 카카오 로그인이 뜨고, 상태는 Firestore에 저장돼 재배포에도 유지된다.
+
+## 로그인 방법 (세션 모드 — 대체)
 
 ### A. 웹 로그인 (권장, 자동)
 브라우저에서 접속 → 카카오 로그인·동의 → 서버가 토큰 자동 발급·세션 저장:
@@ -80,5 +95,5 @@ get_keyword_performance(date_preset="LAST_7DAY")   # 이후 인자 없이
 
 ## 남은 강화 (follow-up)
 
-- **세션 영속화**: 인메모리 → Firestore 백엔드(`token_store`)로 재배포/콜드스타트/멀티인스턴스 대응.
-- **멀티유저**: Google Workspace OAuth로 per-user 세션 분리 + /mcp OAuth 게이트.
+- ✅ **OAuth 로그인-온-커넥트 + Firestore 영속화** — 완료(재배포 시 토큰 재사용). 토큰 폐기는 카카오 `/v1/business/revoke` 연동.
+- [ ] 메시지형/전환 지표 라이브 확정, 리포트 기간 합계 모드, 관측성·감사 로그 (모먼트 MCP ROADMAP과 공유).

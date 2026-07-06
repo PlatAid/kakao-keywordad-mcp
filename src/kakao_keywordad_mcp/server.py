@@ -47,10 +47,55 @@ from .token_store import Session, build_session_store_from_env
 load_dotenv()
 
 API_PREFIX = "/openapi/v1"
+SCOPE = "keyword_management"  # Kakao business scope for keyword (search) ads
+
+
+def _build_oauth_storage():
+    """Persistent OAuth-state store (client registrations, authorized tokens).
+
+    In-memory/file storage is wiped on every Cloud Run redeploy, which forces a
+    re-login and mints a **new** Kakao business token each time — that piles up
+    toward Kakao's per-user issuance cap (KOE236). Backing the state with
+    Firestore lets redeploys **reuse** the existing token instead of re-minting.
+
+    Enabled when GCP_PROJECT_ID is set; returns None (→ default file storage)
+    otherwise, so local runs need no GCP. Same pattern as the Naver / Moment MCPs.
+    """
+    project = os.environ.get("GCP_PROJECT_ID")
+    if not project:
+        return None
+    try:
+        from key_value.aio.stores.firestore import (
+            FirestoreStore,
+            FirestoreV1CollectionSanitizationStrategy,
+            FirestoreV1KeySanitizationStrategy,
+        )
+
+        return FirestoreStore(
+            project=project,
+            database=os.environ.get("KAKAO_OAUTH_FIRESTORE_DATABASE") or None,
+            default_collection=os.environ.get(
+                "KAKAO_OAUTH_FIRESTORE_COLLECTION", "oauth_state"
+            ),
+            key_sanitization_strategy=FirestoreV1KeySanitizationStrategy(),
+            collection_sanitization_strategy=FirestoreV1CollectionSanitizationStrategy(),
+        )
+    except Exception as e:  # noqa: BLE001
+        logging.warning("Firestore OAuth store unavailable (%s); using file storage", e)
+        return None
 
 
 def _build_auth():
     """Endpoint access gate for the hosted server.
+
+    KAKAO_AUTH_MODE=oauth → **Kakao login-on-connect** (like Google/Naver MCPs):
+      the MCP server is an OAuth-protected resource whose IdP is Kakao business-
+      auth, so connecting a client triggers the Kakao login and every request
+      carries the Kakao business token (see kakao_oauth.py). Needs PUBLIC_BASE_URL
+      and the app creds (config.py). This is the recommended hosted mode.
+
+    Otherwise the legacy gates below apply (Google Workspace OAuth / static
+    bearer / none), with the /auth/kakao/* session-login routes still available.
 
     Priority:
       1. Google Workspace OAuth — multi-user, per-user identity (set the
@@ -64,6 +109,22 @@ def _build_auth():
     NB: this gates *who reaches the server* (endpoint access), separate from the
     Kakao *business token* which authorizes *what ad data* (via the login tool).
     """
+    if os.environ.get("KAKAO_AUTH_MODE", "").lower() == "oauth":
+        base = os.environ.get("PUBLIC_BASE_URL")
+        cfg = load_app_config()
+        if base and cfg.rest_api_key:
+            from .kakao_oauth import KakaoBusinessProvider
+
+            return KakaoBusinessProvider(
+                client_id=cfg.rest_api_key,
+                client_secret=cfg.business_client_secret,
+                base_url=base,
+                scope=SCOPE,
+                resource_ids=os.environ.get("KAKAO_RESOURCE_IDS"),  # e.g. "keyword:*" = 전체 계정
+                jwt_signing_key=os.environ.get("KAKAO_MCP_OAUTH_JWT_KEY"),
+                client_storage=_build_oauth_storage(),
+            )
+
     cid = os.environ.get("KAKAO_MCP_OAUTH_CLIENT_ID")
     secret = os.environ.get("KAKAO_MCP_OAUTH_CLIENT_SECRET")
     base_url = os.environ.get("PUBLIC_BASE_URL")
@@ -131,26 +192,54 @@ def _sess() -> Session:
     return _store.get(_SESSION_KEY)
 
 
+def _oauth_ctx():
+    """The current request's OAuth AccessToken (KAKAO_AUTH_MODE=oauth), or None."""
+    try:
+        from fastmcp.server.dependencies import get_access_token
+
+        return get_access_token()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _tok(business_token: str | None) -> str:
-    """Resolve the business token: explicit arg → login session → error."""
-    tok = business_token or _sess().business_token
-    if not tok:
-        raise KakaoAuthError(
-            "로그인되어 있지 않습니다. login(business_token)으로 먼저 로그인하거나 "
-            "business_token 인자를 직접 전달하세요."
-        )
-    return tok
+    """Resolve the business token: explicit arg → OAuth request token → login
+    session. Supports both the OAuth login-on-connect mode and session mode."""
+    if business_token:
+        return business_token
+    ctx = _oauth_ctx()
+    if ctx is not None and getattr(ctx, "token", None):
+        return ctx.token
+    if _sess().business_token:
+        return _sess().business_token
+    raise KakaoAuthError(
+        "인증되어 있지 않습니다. (OAuth 모드) 클라이언트에서 카카오 로그인하거나, "
+        "(세션 모드) login(business_token) 후 사용하세요."
+    )
 
 
 def _acct(ad_account_id: str | None) -> str:
-    """Resolve the target ad account: explicit arg → session → error."""
-    acct = ad_account_id or _sess().ad_account_id
-    if not acct:
-        raise ValueError(
-            "대상 광고계정이 없습니다. use_account(ad_account_id)로 지정하거나 "
-            "ad_account_id 인자를 전달하세요. (get_token_info로 접근 가능 계정 확인)"
-        )
-    return acct
+    """Resolve the target ad account: explicit arg → session → (OAuth) the token's
+    sole concrete accessible account → error."""
+    if ad_account_id:
+        return ad_account_id
+    if _sess().ad_account_id:
+        return _sess().ad_account_id
+    ctx = _oauth_ctx()
+    if ctx is not None:
+        # "*" is a wildcard ("all accounts"), not a concrete selectable account —
+        # never auto-send it as adAccountId. Only auto-pick a sole concrete id.
+        ids = [
+            str(a)
+            for a in ((getattr(ctx, "claims", None) or {}).get("ad_account_ids") or [])
+            if a != "*"
+        ]
+        if len(ids) == 1:
+            return ids[0]
+    raise ValueError(
+        "대상 광고계정이 없습니다. use_account(ad_account_id)로 지정하거나 "
+        "ad_account_id 인자를 전달하세요. (get_token_info로 접근 가능 계정 확인)"
+    )
 
 
 def _client(business_token: str | None, ad_account_id: str | None = None) -> KakaoClient:
@@ -333,8 +422,27 @@ async def logout() -> dict[str, Any]:
 
 @mcp.tool(annotations=_READ_ONLY)
 async def session_status() -> dict[str, Any]:
-    """현재 세션 상태(로그인 여부·token_user_id·선택된 계정). 토큰 값은 노출하지 않음."""
-    return _sess().masked()
+    """현재 인증 상태(로그인 여부·token_user_id·선택된 계정). 토큰 값은 노출하지 않음.
+
+    OAuth 로그인-온-커넥트 모드면 요청의 OAuth 토큰 컨텍스트를 보고(=실제 인증 경로),
+    아니면 세션 저장소(login 툴/웹 로그인)를 본다."""
+    ctx = _oauth_ctx()
+    if ctx is not None and getattr(ctx, "token", None):
+        claims = getattr(ctx, "claims", None) or {}
+        tok = ctx.token
+        ids = [str(a) for a in (claims.get("ad_account_ids") or [])]
+        concrete = [i for i in ids if i != "*"]
+        sel = _sess().ad_account_id or (concrete[0] if len(concrete) == 1 else None)
+        return {
+            "logged_in": True,
+            "mode": "oauth",
+            "token_tail": f"…{tok[-4:]}" if len(tok) >= 4 else None,
+            "token_user_id": claims.get("token_user_id"),
+            "ad_account_id": sel,
+            "accessible_ad_account_ids": ids,
+            "all_accounts": "*" in ids,
+        }
+    return {"mode": "session", **_sess().masked()}
 
 
 # ==========================================================================
@@ -372,7 +480,7 @@ async def kakao_login(request: Request) -> Response:
         "client_id": cfg.rest_api_key,
         "redirect_uri": cfg.redirect_uri,
         "response_type": "code",
-        "scope": request.query_params.get("scope", "keyword_management"),
+        "scope": request.query_params.get("scope", SCOPE),
         "state": state,
     }
     return RedirectResponse(f"{BUSINESS_AUTHORIZE_URL}?{urlencode(params)}")
@@ -812,12 +920,22 @@ async def get_performance_report(
 
 
 def main() -> None:
-    """Console entrypoint. Transport via env: KAKAO_MCP_TRANSPORT=stdio|http."""
+    """Console entrypoint. Transport via env: KAKAO_MCP_TRANSPORT=stdio|http.
+
+    HTTP mode disables FastMCP 3.4.3+'s Host-header guard (localhost-only by
+    default → 421 on the Cloud Run domain). Unnecessary behind Cloud Run TLS.
+    Version-tolerant: older FastMCP without the param uses the default app."""
     transport = os.environ.get("KAKAO_MCP_TRANSPORT", "stdio")
     if transport == "http":
+        import uvicorn
+
         host = os.environ.get("HOST", "0.0.0.0")
         port = int(os.environ.get("PORT", "8080"))
-        mcp.run(transport="streamable-http", host=host, port=port)
+        try:
+            app = mcp.http_app(host_origin_protection=False)
+        except TypeError:
+            app = mcp.http_app()
+        uvicorn.run(app, host=host, port=port)
     else:
         mcp.run()
 

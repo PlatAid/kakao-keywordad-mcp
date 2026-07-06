@@ -15,17 +15,24 @@
 > 계층(`auth.py`/`config.py`/`business_auth_api.py`/`scripts/get_business_token.py`)은 사실상 공유하고,
 > **호스트·계층·엔드포인트만 다르다**. 검색광고에는 **키워드 계층**과 **품질지수**가 추가된다.
 
-## 현재 상태: 읽기 툴 21종 + 리소스 2종 (라이브 검증 대기)
+## 현재 상태: 읽기 툴 21종 + 리소스 2종 · Cloud Run 배포 · 라이브 검증 완료
 
 ## 인증 모델 — 사용자별 비즈니스 토큰 (중요)
 
 - 비즈니스 토큰은 **사용자별**(로그인한 카카오계정). `refresh_token` 없음 → 재발급 없이 재사용, 401 시 재발급.
-- 접근 가능한 광고계정은 `tokeninfo.ad_account_ids`가 결정.
+  불필요한 재발급은 발급 개수 한도(KOE236) 유발 → 재사용 원칙.
+- 접근 가능한 광고계정은 `tokeninfo.ad_account_ids`가 결정(`resource_ids=keyword:*` 동의 시 전체 계정).
 - **비즈니스 토큰·광고계정 ID는 `.env`에 저장하지 않는다.** 사용자마다 바뀌는 런타임 값이라 툴 호출 시
   인자(`business_token`, `ad_account_id`)로 전달한다. `.env`엔 **앱 수준 발급 자격증명만** 둔다.
 - 필요 scope: **`keyword_management`** (조회·운영, 생성/삭제 제외).
 
-### 호출 흐름
+### 두 가지 인증 모드 (자매 모먼트 MCP와 동일)
+- **OAuth 로그인-온-커넥트**(호스팅 권장, `KAKAO_AUTH_MODE=oauth`): 서버가 OAuth 보호 리소스가 되고 IdP는
+  카카오 비즈니스 인증 — 클라이언트 연결 시 **카카오 로그인**이 뜨고 각 요청이 토큰을 실어 온다. OAuth 상태는
+  **Firestore에 영속화**되어 재배포해도 토큰을 재사용(재발급 없음)한다(KOE236 방지). 자세한 건 [DEPLOY.md](DEPLOY.md).
+- **세션 로그인**(로컬/stdio): `login(business_token)` → `use_account(ad_account_id)` → 이후 인자 없이 조회.
+
+### 호출 흐름 (세션 모드)
 1. `get_token_info(business_token)` → 접근 가능 계정(`ad_account_ids`) 확인
 2. 그중 하나를 `ad_account_id`로 골라 캠페인/키워드/리포트 조회
 

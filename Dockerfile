@@ -10,7 +10,7 @@ WORKDIR /app
 # Install deps first for layer caching.
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install --upgrade pip && pip install "."
+RUN pip install --upgrade pip && pip install ".[gcp]"
 
 # Cloud Run injects PORT (default 8080); server reads it in main().
 EXPOSE 8080
